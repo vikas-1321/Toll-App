@@ -1,4 +1,6 @@
 import { FontAwesome5 } from '@expo/vector-icons';
+import AsyncStorage from '@react-native-async-storage/async-storage';
+import NetInfo from "@react-native-community/netinfo";
 import { LinearGradient } from 'expo-linear-gradient';
 import * as Location from 'expo-location';
 import {
@@ -18,14 +20,10 @@ import React, { useEffect, useRef, useState } from 'react';
 import { ActivityIndicator, Alert, AppState, StyleSheet, Text, View } from 'react-native';
 import { auth, db } from '../../src/firebaseConfig';
 
-// --- NEW IMPORTS ---
-import AsyncStorage from '@react-native-async-storage/async-storage';
-import NetInfo from "@react-native-community/netinfo";
-
-// Type definitions
+// --- Types ---
 type Point = { lat: number; lng: number; };
 type TollZone = { id: string; name: string; coordinates: Point[]; toll_amount?: number; };
-type PendingDeduction = { entry: Location.LocationObject; exit: Location.LocationObject; zone: TollZone; };
+type PendingDeduction = { entry: Location.LocationObject; exit: Location.LocationObject; zone: TollZone; tripId: string; };
 type GpsStatus = 'Connected' | 'Searching...' | 'Disconnected' | 'Permission Denied';
 type OfflineTransaction = {
   userId: string;
@@ -33,12 +31,18 @@ type OfflineTransaction = {
   zoneName: string;
   amount: number;
   distance: string;
-  timestamp: Date;
+  timestamp: string; // Stored as ISO string in JSON
+  tripId: string;
+};
+type Vehicle = {
+  vehicleNumber: string;
+  vehicleType: string;
+  rcNumber: string;
 };
 
-// Helper function to calculate distance (displacement)
+// --- Helpers ---
 const getDistance = (lat1: number, lon1: number, lat2: number, lon2: number) => {
-  const R = 6371e3; // metres
+  const R = 6371e3;
   const φ1 = (lat1 * Math.PI) / 180;
   const φ2 = (lat2 * Math.PI) / 180;
   const Δφ = ((lat2 - lat1) * Math.PI) / 180;
@@ -48,7 +52,6 @@ const getDistance = (lat1: number, lon1: number, lat2: number, lon2: number) => 
   return R * c;
 };
 
-// Helper function for geofencing
 const isPointInPolygon = (point: Point, polygon: Point[]) => {
   if (!polygon) return false;
   let isInside = false;
@@ -63,35 +66,89 @@ const isPointInPolygon = (point: Point, polygon: Point[]) => {
   return isInside;
 };
 
+const getRatePerMeter = (vehicleType: string | undefined) => {
+  if (!vehicleType) return 0.5;
+  const type = vehicleType.toLowerCase();
+  if (type.includes('two') || type.includes('bike') || type.includes('scooter')) return 0;
+  if (type.includes('auto') || type.includes('taxi') || type.includes('cab')) return 1.0;
+  if (type.includes('light') || type.includes('commercial') || type.includes('lcv')) return 1.5;
+  if (type.includes('heavy') || type.includes('truck') || type.includes('bus')) return 2.0;
+  return 0.5;
+};
+
+// --- Persistent Trip ID Helpers ---
+const addProcessedTripId = async (tripId: string) => {
+  try {
+    const existing = await AsyncStorage.getItem('processedTripIds');
+    const processedIds = existing ? JSON.parse(existing) : [];
+    if (!processedIds.includes(tripId)) {
+      processedIds.push(tripId);
+      if (processedIds.length > 1000) processedIds.splice(0, processedIds.length - 1000);
+      await AsyncStorage.setItem('processedTripIds', JSON.stringify(processedIds));
+    }
+  } catch (error) {
+    console.error('Failed to save processed trip ID:', error);
+  }
+};
+
+const isTripIdProcessed = async (tripId: string): Promise<boolean> => {
+  try {
+    const existing = await AsyncStorage.getItem('processedTripIds');
+    const processedIds = existing ? JSON.parse(existing) : [];
+    return processedIds.includes(tripId);
+  } catch (error) {
+    return false;
+  }
+};
+
+const generateTripId = () => {
+  const timestamp = Date.now();
+  const random = Math.floor(Math.random() * 10000).toString().padStart(4, '0');
+  return `TRIP-${timestamp}-${random}`;
+};
+
 const HomeScreen = () => {
-  // State Management
   const [userName, setUserName] = useState('');
   const [walletBalance, setWalletBalance] = useState<number | null>(null);
+  const [selectedVehicle, setSelectedVehicle] = useState<Vehicle | null>(null);
   const [location, setLocation] = useState<Location.LocationObject | null>(null);
   const [tollZones, setTollZones] = useState<TollZone[]>([]);
   const [loading, setLoading] = useState(true);
 
-  // States for advanced geofencing logic
   const [physicallyInZone, setPhysicallyInZone] = useState<TollZone | null>(null);
   const [tripZone, setTripZone] = useState<TollZone | null>(null);
   const [entryPoint, setEntryPoint] = useState<Location.LocationObject | null>(null);
   const [pendingDeduction, setPendingDeduction] = useState<PendingDeduction | null>(null);
 
-  // Live GPS Status state
   const [gpsStatus, setGpsStatus] = useState<GpsStatus>('Searching...');
-  
-  // Offline state
   const [isOffline, setIsOffline] = useState(false);
+  const [isSyncing, setIsSyncing] = useState(false);
 
-  // Refs for smoothing and timers
   const locationHistoryRef = useRef<Location.LocationObject[]>([]);
   const exitTimerRef = useRef<number | null>(null);
+  const tripIdRef = useRef<string | null>(null);
+  const processedTripIdsRef = useRef<Set<string>>(new Set());
+  const [processedIdsLoaded, setProcessedIdsLoaded] = useState(false);
 
-  // Effect to fetch user data (from Firestore)
+  // Load processed IDs on mount
+  useEffect(() => {
+    const loadProcessedIds = async () => {
+      try {
+        const existing = await AsyncStorage.getItem('processedTripIds');
+        if (existing) {
+          processedTripIdsRef.current = new Set(JSON.parse(existing));
+        }
+      } catch (e) { console.error(e); }
+      setProcessedIdsLoaded(true);
+    };
+    loadProcessedIds();
+  }, []);
+
+  // Fetch User Data
   useEffect(() => {
     if (!auth.currentUser) return;
     const userDocRef = doc(db, "users", auth.currentUser.uid);
-    const unsubscribe = onSnapshot(userDocRef, (doc: DocumentSnapshot) => {
+    const unsubscribe = onSnapshot(userDocRef, (doc) => {
       if (doc.exists()) {
         const data = doc.data();
         setUserName(data.name || '');
@@ -102,116 +159,102 @@ const HomeScreen = () => {
     return () => unsubscribe();
   }, []);
 
-  // Load any saved pending deduction
+  // Load Pending Deduction
   useEffect(() => {
-    const loadPendingDeduction = async () => {
+    const loadPending = async () => {
       const saved = await AsyncStorage.getItem('pendingDeduction');
-      if (saved) {
-        console.log("Loaded pending deduction from storage:", saved);
-        setPendingDeduction(JSON.parse(saved));
-      }
+      if (saved) setPendingDeduction(JSON.parse(saved));
     };
-    loadPendingDeduction();
+    loadPending();
   }, []);
 
-  // --- UPDATED: Effect for location tracking with Conditional Smoothing & Jump Detection ---
+  // Load Vehicle
+  useEffect(() => {
+    const loadVehicle = async () => {
+      const saved = await AsyncStorage.getItem('selectedVehicle');
+      if (saved) setSelectedVehicle(JSON.parse(saved));
+    };
+    loadVehicle();
+  }, []);
+
+  // Location Tracking
   useEffect(() => {
     let subscriber: Location.LocationSubscription | null = null;
-    const startLocationTracking = async () => {
+    const startTracking = async () => {
       let { status } = await Location.requestForegroundPermissionsAsync();
-      if (status !== 'granted') {
-        Alert.alert("Permission Denied", "Location permission is required.");
-        return;
-      }
+      if (status !== 'granted') return;
       subscriber = await Location.watchPositionAsync(
         { accuracy: Location.Accuracy.BestForNavigation, timeInterval: 1000, distanceInterval: 5 },
         (newLocation) => {
+          if (locationHistoryRef.current.length > 0) {
+            const last = locationHistoryRef.current[locationHistoryRef.current.length - 1];
+            const jump = getDistance(last.coords.latitude, last.coords.longitude, newLocation.coords.latitude, newLocation.coords.longitude);
+            if (jump > 500) locationHistoryRef.current = [];
+          }
+          locationHistoryRef.current.push(newLocation);
+          if (locationHistoryRef.current.length > 3) locationHistoryRef.current.shift();
+
+          const avgLat = locationHistoryRef.current.reduce((sum, loc) => sum + loc.coords.latitude, 0) / locationHistoryRef.current.length;
+          const avgLng = locationHistoryRef.current.reduce((sum, loc) => sum + loc.coords.longitude, 0) / locationHistoryRef.current.length;
           
-          if (physicallyInZone) {
-            // If INSIDE a zone, use RAW location for a fast exit.
-            if (newLocation.coords.accuracy != null && newLocation.coords.accuracy < 75) {
-              setLocation(newLocation);
-            }
-          } else {
-            // If OUTSIDE a zone, use SMOOTHED location with JUMP DETECTION.
-            if (locationHistoryRef.current.length > 0) {
-              const lastLocation = locationHistoryRef.current[locationHistoryRef.current.length - 1];
-              const jumpDistance = getDistance(
-                lastLocation.coords.latitude, lastLocation.coords.longitude,
-                newLocation.coords.latitude, newLocation.coords.longitude
-              );
-              if (jumpDistance > 500) {
-                locationHistoryRef.current = [];
-              }
-            }
-            locationHistoryRef.current.push(newLocation);
-            if (locationHistoryRef.current.length > 7) {
-              locationHistoryRef.current.shift();
-            }
-            const avgLat = locationHistoryRef.current.reduce((sum, loc) => sum + loc.coords.latitude, 0) / locationHistoryRef.current.length;
-            const avgLng = locationHistoryRef.current.reduce((sum, loc) => sum + loc.coords.longitude, 0) / locationHistoryRef.current.length;
-            const smoothedLocation = { ...newLocation, coords: { ...newLocation.coords, latitude: avgLat, longitude: avgLng } };
-            
-            if (newLocation.coords.accuracy != null && newLocation.coords.accuracy < 75) {
-              setLocation(smoothedLocation);
-            }
+          if (newLocation.coords.accuracy != null && newLocation.coords.accuracy < 75) {
+            setLocation({ ...newLocation, coords: { ...newLocation.coords, latitude: avgLat, longitude: avgLng } });
           }
         }
       );
     };
-    startLocationTracking();
-    return () => { if (subscriber) { subscriber.remove(); } };
-  }, [physicallyInZone]);
-
-  // --- THIS IS THE CORRECTED HOOK ---
-  // Effect to fetch toll zones (from Firestore)
-  useEffect(() => {
-    const zonesCollectionRef = collection(db, "tollZones");
-    const q = query(zonesCollectionRef);
-    const unsubscribe = onSnapshot(q, (querySnapshot: QuerySnapshot) => {
-      const loadedZones: TollZone[] = [];
-      querySnapshot.forEach((doc: QueryDocumentSnapshot) => {
-        const data = doc.data();
-        const points = data.tollZones || data.coordinates;
-        if (data && data.name && points && Array.isArray(points)) {
-          loadedZones.push({ id: doc.id, name: data.name, toll_amount: data.toll_amount, coordinates: points });
-        }
-      });
-      setTollZones(loadedZones);
-    });
-    return () => unsubscribe();
+    startTracking();
+    return () => { if (subscriber) subscriber.remove(); };
   }, []);
 
-  // Effect that ONLY determines the physical zone status for the UI
+  // Fetch Zones
+  useEffect(() => {
+    const q = query(collection(db, "tollZones"));
+    const unsub = onSnapshot(q, (snap) => {
+      const loaded = snap.docs.map(doc => {
+        const d = doc.data();
+        return { id: doc.id, name: d.name, toll_amount: d.toll_amount, coordinates: d.tollZones || d.coordinates };
+      }).filter(z => z.coordinates && Array.isArray(z.coordinates)) as TollZone[];
+      setTollZones(loaded);
+    });
+    return () => unsub();
+  }, []);
+
+  // Zone Logic
   useEffect(() => {
     if (!location || tollZones.length === 0) return;
-    const currentLocation: Point = { lat: location.coords.latitude, lng: location.coords.longitude };
+    const currentLoc = { lat: location.coords.latitude, lng: location.coords.longitude };
     let currentZone: TollZone | null = null;
-    for (const zone of tollZones) {
-      if (isPointInPolygon(currentLocation, zone.coordinates)) {
-        currentZone = zone;
+    for (const z of tollZones) {
+      if (isPointInPolygon(currentLoc, z.coordinates)) {
+        currentZone = z;
         break;
       }
     }
+
+    const wasInZone = tripZone !== null;
+    if (!wasInZone && currentZone) {
+      tripIdRef.current = generateTripId(); // New trip started
+    }
+
     setPhysicallyInZone(currentZone);
   }, [location, tollZones]);
 
-  // Effect that manages the trip logic (entry, exit, and grace period)
+  // Trip Exit Logic
   useEffect(() => {
     if (physicallyInZone) {
-      if (exitTimerRef.current) {
-        clearTimeout(exitTimerRef.current);
-        exitTimerRef.current = null;
-      }
+      if (exitTimerRef.current) { clearTimeout(exitTimerRef.current); exitTimerRef.current = null; }
       if (!tripZone) {
         setTripZone(physicallyInZone);
         setEntryPoint(location);
       }
     } else if (!physicallyInZone && tripZone) {
       if (!exitTimerRef.current) {
-        const exitLocation = location;
+        const capturedTripId = tripIdRef.current;
+        const exitLoc = location;
         const timerId = setTimeout(() => {
-          calculateAndChargeToll(entryPoint, exitLocation, tripZone);
+          // Use captured tripId to prevent null reference later
+          calculateAndChargeToll(entryPoint, exitLoc, tripZone, capturedTripId || undefined);
           setTripZone(null);
           setEntryPoint(null);
           exitTimerRef.current = null;
@@ -221,184 +264,238 @@ const HomeScreen = () => {
     }
   }, [physicallyInZone, tripZone, location]);
 
-  // Effect #3: Checks for pending deductions when the balance updates
+  // Effect #3: Process Pending Deductions
   useEffect(() => {
     const processPending = async () => {
-      if (pendingDeduction && walletBalance && !isOffline) {
-        const { entry, exit, zone } = pendingDeduction;
-        const distanceMeters = getDistance(entry.coords.latitude, entry.coords.longitude, exit.coords.latitude, exit.coords.longitude);
-        const ratePerMeter = 50 / 20;
-        const calculatedToll = Math.max(0, Math.round(distanceMeters * ratePerMeter));
-        if (walletBalance - calculatedToll >= 500) {
-          await new Promise((resolve) => setTimeout(resolve, 500));
-          await calculateAndChargeToll(entry, exit, zone);
-          setPendingDeduction(null);
-          await AsyncStorage.removeItem('pendingDeduction');
-        }
+      if (!processedIdsLoaded || !pendingDeduction || !auth.currentUser || isOffline) return;
+
+      const { entry, exit, zone, tripId } = pendingDeduction;
+      const distanceMeters = getDistance(entry.coords.latitude, entry.coords.longitude, exit.coords.latitude, exit.coords.longitude);
+      const ratePerMeter = getRatePerMeter(selectedVehicle?.vehicleType);
+      const calculatedToll = Math.max(0, Math.round(distanceMeters * ratePerMeter));
+
+      // Use stored wallet balance or 0
+      const currentBalance = walletBalance || 0;
+
+      // If balance is sufficient now
+      if (currentBalance >= calculatedToll) {
+        console.log("Processing pending deduction...");
+        
+        // 1. Clear pending deduction FIRST to avoid loops
+        const deductionToProcess = pendingDeduction;
+        setPendingDeduction(null);
+        await AsyncStorage.removeItem('pendingDeduction');
+
+        // 2. Call the main charge function
+        // Note: passing 'true' for isRetry force the check
+        await calculateAndChargeToll(deductionToProcess.entry, deductionToProcess.exit, deductionToProcess.zone, deductionToProcess.tripId);
       }
     };
     processPending();
-  }, [walletBalance, pendingDeduction, isOffline]);
+  }, [walletBalance, pendingDeduction, isOffline, selectedVehicle, processedIdsLoaded]);
 
-  // Effect #4: Live GPS Service Monitoring
+  // Offline Sync
   useEffect(() => {
-    const checkGpsStatus = async () => {
-      const { status } = await Location.getForegroundPermissionsAsync();
-      if (status !== 'granted') {
-        setGpsStatus('Permission Denied');
-        return;
-      }
-      const isGpsEnabled = await Location.hasServicesEnabledAsync();
-      if (!isGpsEnabled) {
-        setGpsStatus('Disconnected');
-      } else if (location) {
-        setGpsStatus('Connected');
-      } else {
-        setGpsStatus('Searching...');
-      }
-    };
-    checkGpsStatus();
-    const intervalId = setInterval(checkGpsStatus, 3000);
-    const appStateSubscription = AppState.addEventListener('change', (nextAppState) => {
-      if (nextAppState === 'active') {
-        checkGpsStatus();
-      }
+    const unsub = NetInfo.addEventListener(state => {
+      const offline = !state.isConnected || !state.isInternetReachable;
+      setIsOffline(offline);
+      if (!offline && !isSyncing) syncOfflineTransactions();
     });
-    return () => {
-      clearInterval(intervalId);
-      appStateSubscription.remove();
-    };
-  }, [location]);
+    return () => unsub();
+  }, [isSyncing, processedIdsLoaded]);
 
-  // Effect #5: Handle Logic Based on GPS Status
-  useEffect(() => {
-    if (!auth.currentUser) return;
-    if (physicallyInZone && gpsStatus === 'Disconnected') {
-      Alert.alert("GPS is Off", "Your GPS is turned off. Please turn on your device's location to ensure accurate toll tracking.", [{ text: "OK" }]);
-    }
-    const userDocRef = doc(db, "users", auth.currentUser.uid);
-    updateDoc(userDocRef, {
-      gpsStatusInZone: physicallyInZone ? gpsStatus : 'not needed'
-    });
-  }, [physicallyInZone, gpsStatus]);
-  
-  // Effect #6: Network listener for Offline Mode
-  useEffect(() => {
-    const unsubscribe = NetInfo.addEventListener(state => {
-      const isCurrentlyOffline = !state.isConnected || !state.isInternetReachable;
-      setIsOffline(isCurrentlyOffline);
-      if (isCurrentlyOffline === false) {
-        syncOfflineTransactions();
-      }
-    });
-    return () => unsubscribe();
-  }, []);
-
-  // Function to sync offline transactions
   const syncOfflineTransactions = async () => {
-    if (!auth.currentUser) return;
+    if (!auth.currentUser || isSyncing || !processedIdsLoaded) return;
+    setIsSyncing(true);
     try {
-      const savedTxs = await AsyncStorage.getItem('offlineTransactions');
-      if (savedTxs === null) return;
-      const transactions: OfflineTransaction[] = JSON.parse(savedTxs);
-      const userId = auth.currentUser.uid;
-      const userDocRef = doc(db, "users", userId);
-      for (const tx of transactions) {
-        await updateDoc(userDocRef, { walletBalance: increment(-tx.amount) });
-        await addDoc(collection(db, "transactions"), {
-          userId: tx.userId, zoneId: tx.zoneId, zoneName: tx.zoneName,
-          amount: tx.amount, distance: tx.distance, type: 'debit',
-          timestamp: new Date(tx.timestamp), 
-        });
+      const saved = await AsyncStorage.getItem('offlineTransactions');
+      if (saved) {
+        const txs: OfflineTransaction[] = JSON.parse(saved);
+        // Clear immediately so we don't loop if errors happen individually
+        await AsyncStorage.removeItem('offlineTransactions'); 
+        
+        for (const tx of txs) {
+          // Re-use logic, passing the specific tripId from the offline record
+          await calculateAndChargeToll(
+            null, null, // entry/exit null because we just need to charge, metrics are in tx
+            null, 
+            tx.tripId, 
+            tx // Pass full transaction object to skip recalculation
+          );
+        }
+        console.log("Synced offline transactions");
       }
-      await AsyncStorage.removeItem('offlineTransactions');
     } catch (e) {
-      console.error("Failed to sync offline transactions:", e);
+      console.error(e);
+    } finally {
+      setIsSyncing(false);
     }
   };
 
-  const calculateAndChargeToll = async (entry: Location.LocationObject | null, exit: Location.LocationObject | null, zone: TollZone | null) => {
-    if (!entry || !exit || !zone || !auth.currentUser) return;
-    const distanceMeters = getDistance(entry.coords.latitude, entry.coords.longitude, exit.coords.latitude, exit.coords.longitude);
-    const ratePerMeter = 50 / 20;
-    const calculatedToll = Math.max(0, Math.round(distanceMeters * ratePerMeter));
+  // --- MAIN CHARGE FUNCTION ---
+  // Centralized logic to prevent duplicates
+  const calculateAndChargeToll = async (
+    entry: Location.LocationObject | null,
+    exit: Location.LocationObject | null,
+    zone: TollZone | null,
+    tripId?: string,
+    preCalculatedTx?: OfflineTransaction // Optional: if coming from offline sync
+  ) => {
+    if (!auth.currentUser) return;
+
+    // 1. Get Effective Trip ID
+    let effectiveTripId = tripId || tripIdRef.current;
+    if (!effectiveTripId) {
+      effectiveTripId = generateTripId();
+      tripIdRef.current = effectiveTripId;
+    }
+
+    // 2. IDEMPOTENCY CHECK: Stop if this trip ID was already processed
+    // Check memory ref first (fast) then storage (slow)
+    if (processedTripIdsRef.current.has(effectiveTripId)) {
+      console.log(`Trip ${effectiveTripId} already in memory ref, skipping.`);
+      return;
+    }
+    if (await isTripIdProcessed(effectiveTripId)) {
+      console.log(`Trip ${effectiveTripId} found in storage, skipping.`);
+      // Sync memory ref
+      processedTripIdsRef.current.add(effectiveTripId);
+      return;
+    }
+
+    // 3. Calculate Amounts
+    let calculatedToll = 0;
+    let distanceMeters = 0;
+    let zoneName = '';
+    let zoneId = '';
+
+    if (preCalculatedTx) {
+      calculatedToll = preCalculatedTx.amount;
+      zoneName = preCalculatedTx.zoneName;
+      zoneId = preCalculatedTx.zoneId;
+      distanceMeters = parseInt(preCalculatedTx.distance.replace('m', ''));
+    } else if (entry && exit && zone) {
+      distanceMeters = getDistance(entry.coords.latitude, entry.coords.longitude, exit.coords.latitude, exit.coords.longitude);
+      const ratePerMeter = getRatePerMeter(selectedVehicle?.vehicleType);
+      calculatedToll = Math.max(0, Math.round(distanceMeters * ratePerMeter));
+      zoneName = zone.name;
+      zoneId = zone.id;
+    } else {
+      return; // Invalid data
+    }
+
     const userId = auth.currentUser.uid;
 
-    if (isOffline) {
-      Alert.alert("Offline: Toll Saved", `You traveled ${distanceMeters.toFixed(0)}m. A toll of ₹${calculatedToll.toFixed(2)} will be deducted when you reconnect.`);
-      const newOfflineTx: OfflineTransaction = {
-        userId, zoneId: zone.id, zoneName: zone.name,
-        amount: calculatedToll, distance: `${distanceMeters.toFixed(0)}m`,
-        timestamp: new Date(),
-      };
-      const existingTxs = await AsyncStorage.getItem('offlineTransactions');
-      const txs = existingTxs ? JSON.parse(existingTxs) : [];
-      txs.push(newOfflineTx);
-      await AsyncStorage.setItem('offlineTransactions', JSON.stringify(txs));
-    } else {
-      if (walletBalance !== null && walletBalance - calculatedToll < 500) {
-        Alert.alert("Low Balance", `Toll of ₹${calculatedToll.toFixed(2)} could not be charged. This will be deducted automatically when you add funds.`);
-        if (!pendingDeduction) {
-          const newPending = { entry, exit, zone };
-          setPendingDeduction(newPending);
-          await AsyncStorage.setItem('pendingDeduction', JSON.stringify(newPending));
+    // 4. OFFLINE BRANCH
+    if (isOffline && !preCalculatedTx) {
+        // If offline and NOT a sync operation (sync operations pass preCalculatedTx)
+        // Check balance limit locally if possible, or just queue it
+        const currentBal = walletBalance || 0;
+        
+        if (currentBal < calculatedToll) {
+            // Save as pending, DO NOT mark as processed
+            const newPending: PendingDeduction = { entry: entry!, exit: exit!, zone: zone!, tripId: effectiveTripId };
+            setPendingDeduction(newPending);
+            await AsyncStorage.setItem('pendingDeduction', JSON.stringify(newPending));
+            Alert.alert("Saved as Pending", `Low balance. Toll ₹${calculatedToll} queued.`);
+            return;
         }
+
+        // Save to offline queue. 
+        // IMPORTANT: Do NOT mark as processed yet. Sync function will handle that.
+        const newOfflineTx: OfflineTransaction = {
+            userId, zoneId, zoneName, amount: calculatedToll, 
+            distance: `${distanceMeters.toFixed(0)}m`, 
+            timestamp: new Date().toISOString(),
+            tripId: effectiveTripId
+        };
+        const existing = await AsyncStorage.getItem('offlineTransactions');
+        const list = existing ? JSON.parse(existing) : [];
+        list.push(newOfflineTx);
+        await AsyncStorage.setItem('offlineTransactions', JSON.stringify(list));
+        
+        Alert.alert("Offline", "Toll saved locally. Will deduct when online.");
         return;
-      }
-      const userDocRef = doc(db, "users", userId);
-      await updateDoc(userDocRef, { walletBalance: increment(-calculatedToll) });
-      await addDoc(collection(db, "transactions"), { userId, zoneId: zone.id, zoneName: zone.name, amount: calculatedToll, distance: `${distanceMeters.toFixed(0)}m`, type: 'debit', timestamp: serverTimestamp() });
-      Alert.alert("Toll Charged", `You traveled ${distanceMeters.toFixed(0)}m. A toll of ₹${calculatedToll.toFixed(2)} has been deducted.`);
+    }
+
+    // 5. ONLINE BRANCH
+    // Check Balance
+    // If coming from offline sync (preCalculatedTx), we assume we must deduct regardless? 
+    // Or check balance again? Let's check balance.
+    const currentBal = walletBalance || 0;
+    if (currentBal < calculatedToll) {
+         if (!pendingDeduction && entry && exit && zone) {
+            const newPending: PendingDeduction = { entry, exit, zone, tripId: effectiveTripId };
+            setPendingDeduction(newPending);
+            await AsyncStorage.setItem('pendingDeduction', JSON.stringify(newPending));
+         }
+         if (!preCalculatedTx) {
+             Alert.alert("Insufficient Funds", `Toll ₹${calculatedToll} queued.`);
+         }
+         return; 
+    }
+
+    // 6. EXECUTE CHARGE
+    // CRITICAL: Mark as processed BEFORE DB call to prevent race conditions
+    await addProcessedTripId(effectiveTripId);
+    processedTripIdsRef.current.add(effectiveTripId);
+
+    try {
+        const userDocRef = doc(db, "users", userId);
+        await updateDoc(userDocRef, { walletBalance: increment(-calculatedToll) });
+        
+        // Optimistic UI update
+        setWalletBalance(prev => (prev !== null ? prev - calculatedToll : null));
+
+        const txData: any = {
+            userId, zoneId, zoneName, amount: calculatedToll,
+            distance: `${distanceMeters.toFixed(0)}m`,
+            type: 'debit', timestamp: serverTimestamp(),
+            tripId: effectiveTripId
+        };
+        if (selectedVehicle) {
+            txData.vehicleNumber = selectedVehicle.vehicleNumber;
+            txData.vehicleType = selectedVehicle.vehicleType;
+            txData.rcNumber = selectedVehicle.rcNumber;
+        }
+        await addDoc(collection(db, "transactions"), txData);
+
+        if (!preCalculatedTx) {
+            Alert.alert("Toll Charged", `₹${calculatedToll} deducted for ${distanceMeters.toFixed(0)}m.`);
+        }
+    } catch (e) {
+        console.error("Charge failed", e);
+        // If DB fails, we technically marked it processed. 
+        // In a real app, you might want to rollback, but for preventing double-charge, this is safer.
     }
   };
 
-  if (loading) {
-    return <ActivityIndicator size="large" style={styles.loader} />;
-  }
+  if (loading) return <ActivityIndicator size="large" style={styles.loader} />;
 
   return (
     <View style={styles.container}>
       <View style={styles.header}>
         <Text style={styles.greeting}>Hello,</Text>
         <Text style={styles.userName}>{userName || 'User'}</Text>
+        {selectedVehicle && <Text style={styles.vehicleInfo}>Vehicle: {selectedVehicle.vehicleNumber} ({selectedVehicle.vehicleType})</Text>}
       </View>
+
       <View style={styles.infoContainer}>
         <View style={styles.infoBox}>
            <FontAwesome5 name="wallet" size={20} color="#8f94fb" style={styles.infoIcon} />
-           <View>
-             <Text style={styles.infoLabel}>Wallet Balance</Text>
-             <Text style={styles.infoValue}>₹{walletBalance?.toFixed(2) || '0.00'}</Text>
-           </View>
+           <View><Text style={styles.infoLabel}>Wallet Balance</Text><Text style={styles.infoValue}>₹{walletBalance?.toFixed(2) || '0.00'}</Text></View>
         </View>
         <View style={styles.infoBox}>
-          <FontAwesome5 
-            name={isOffline ? "wifi-slash" : (gpsStatus === 'Connected' ? "map-marker-alt" : "compass")} 
-            size={20} 
-            color={isOffline || gpsStatus !== 'Connected' ? '#d9534f' : '#34A853'} 
-            style={styles.infoIcon} 
-          />
-           <View>
-             <Text style={styles.infoLabel}>GPS Status</Text>
-             <Text style={styles.infoValue}>{isOffline ? 'Offline' : gpsStatus}</Text>
-           </View>
+          <FontAwesome5 name={isOffline ? "wifi-slash" : (gpsStatus === 'Connected' ? "map-marker-alt" : "compass")} size={20} color={isOffline || gpsStatus !== 'Connected' ? '#d9534f' : '#34A853'} style={styles.infoIcon} />
+           <View><Text style={styles.infoLabel}>GPS Status</Text><Text style={styles.infoValue}>{isOffline ? 'Offline' : gpsStatus}</Text></View>
         </View>
       </View>
-      <LinearGradient
-        colors={physicallyInZone ? ['#FFD166', '#FFB703'] : ['#4DDE9B', '#34A853']}
-        style={styles.statusCard}
-      >
+
+      <LinearGradient colors={physicallyInZone ? ['#FFD166', '#FFB703'] : ['#4DDE9B', '#34A853']} style={styles.statusCard}>
         {physicallyInZone ? (
-          <>
-            <FontAwesome5 name="exclamation-circle" style={styles.icon} color="#fff" />
-            <Text style={styles.title}>Entering Zone</Text>
-            <Text style={styles.zoneName}>{physicallyInZone.name}</Text>
-          </>
+          <><FontAwesome5 name="exclamation-circle" style={styles.icon} color="#fff" /><Text style={styles.title}>Entering Zone</Text><Text style={styles.zoneName}>{physicallyInZone.name}</Text></>
         ) : (
-          <>
-            <FontAwesome5 name="check-circle" style={styles.icon} color="#fff" />
-            <Text style={styles.title}>All Clear</Text>
-            <Text style={styles.subtitle}>You are not in a toll zone.</Text>
-          </>
+          <><FontAwesome5 name="check-circle" style={styles.icon} color="#fff" /><Text style={styles.title}>All Clear</Text><Text style={styles.subtitle}>You are not in a toll zone.</Text></>
         )}
       </LinearGradient>
     </View>
@@ -411,6 +508,7 @@ const styles = StyleSheet.create({
   header: { marginTop: 50, marginBottom: 20 },
   greeting: { fontSize: 22, color: '#888' },
   userName: { fontSize: 34, fontWeight: '700', color: '#222' },
+  vehicleInfo: { fontSize: 16, color: '#666', marginTop: 5 },
   infoContainer: { flexDirection: 'row', justifyContent: 'space-around', backgroundColor: '#fff', borderRadius: 20, paddingVertical: 20, marginBottom: 25, shadowColor: '#000', shadowOffset: { width: 0, height: 5 }, shadowOpacity: 0.08, shadowRadius: 15, elevation: 5 },
   infoBox: { flexDirection: 'row', alignItems: 'center' },
   infoIcon: { marginRight: 10 },

@@ -2,37 +2,71 @@ import { FontAwesome5 } from '@expo/vector-icons';
 import { LinearGradient } from 'expo-linear-gradient';
 import { Link } from 'expo-router';
 // Import the new function from firebase/auth
+import AsyncStorage from '@react-native-async-storage/async-storage';
 import { sendPasswordResetEmail, signInWithEmailAndPassword } from 'firebase/auth';
+import { doc, getDoc } from 'firebase/firestore';
 import React, { useState } from 'react';
 import {
-  ActivityIndicator,
-  Alert,
-  KeyboardAvoidingView,
-  Platform,
-  ScrollView,
-  StyleSheet,
-  Text,
-  TextInput,
-  TouchableOpacity,
-  View
+    ActivityIndicator,
+    Alert,
+    KeyboardAvoidingView,
+    Platform,
+    ScrollView,
+    StyleSheet,
+    Text,
+    TextInput,
+    TouchableOpacity,
+    View
 } from 'react-native';
-import { auth } from '../src/firebaseConfig';
+import { auth, db } from '../src/firebaseConfig';
+
+// Type definitions
+type Vehicle = {
+  vehicleNumber: string;
+  vehicleType: string;
+  rcNumber: string;
+};
 
 const LoginScreen = () => {
   const [email, setEmail] = useState('');
+  const [vehicleNumber, setVehicleNumber] = useState('');
   const [password, setPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
   const [loading, setLoading] = useState(false);
+  const [selectedVehicle, setSelectedVehicle] = useState<Vehicle | null>(null);
 
   const handleLogin = async () => {
-    if (!email || !password) {
+    if (!email || !vehicleNumber || !password) {
       Alert.alert('Error', 'Please fill in all fields.');
       return;
     }
     setLoading(true);
     try {
-      await signInWithEmailAndPassword(auth, email, password);
-      // The root layout will handle navigation on successful login
+      const userCredential = await signInWithEmailAndPassword(auth, email, password);
+      
+      // Get user's vehicles
+      const userDoc = await getDoc(doc(db, "users", userCredential.user.uid));
+      if (userDoc.exists() && userDoc.data().vehicles) {
+        const vehicles = userDoc.data().vehicles;
+        
+        // Find the vehicle that matches the entered vehicle number
+        const matchingVehicle = vehicles.find((v: Vehicle) => 
+          v.vehicleNumber.toUpperCase() === vehicleNumber.toUpperCase()
+        );
+        
+        if (matchingVehicle) {
+          setSelectedVehicle(matchingVehicle);
+          // Save selected vehicle to AsyncStorage
+          await AsyncStorage.setItem('selectedVehicle', JSON.stringify(matchingVehicle));
+          Alert.alert('Login Successful', `Logged in with vehicle: ${matchingVehicle.vehicleNumber}`);
+        } else {
+          Alert.alert('Error', 'Vehicle number not found in your account.');
+          await auth.signOut(); // Sign out if vehicle not found
+        }
+      } else {
+        Alert.alert('Error', 'No vehicles found in your account.');
+        await auth.signOut(); // Sign out if no vehicles
+      }
     } catch (error: any) {
       Alert.alert('Login Error', error.message);
     } finally {
@@ -40,22 +74,24 @@ const LoginScreen = () => {
     }
   };
 
-  // --- NEW FUNCTION: Handle Forgot Password ---
   const handleForgotPassword = async () => {
     if (!email) {
-      Alert.alert('Forgot Password', 'Please enter your email address in the email field first.');
+      Alert.alert('Error', 'Please enter your email address first.');
       return;
     }
-    setLoading(true);
+    
     try {
       await sendPasswordResetEmail(auth, email);
-      Alert.alert('Password Reset', 'A password reset link has been successfully sent to your email.');
+      Alert.alert(
+        'Password Reset Email Sent',
+        'Check your email inbox for instructions to reset your password.',
+        [{ text: 'OK' }]
+      );
     } catch (error: any) {
       Alert.alert('Error', error.message);
-    } finally {
-      setLoading(false);
     }
   };
+
 
   return (
     <LinearGradient colors={['#e8edff', '#ffffff']} style={styles.gradientBackground}>
@@ -87,6 +123,18 @@ const LoginScreen = () => {
             </View>
 
             <View style={styles.inputContainer}>
+              <FontAwesome5 name="car" size={16} color="#4a76ff" style={styles.icon} />
+              <TextInput
+                style={styles.input}
+                placeholder="Vehicle Number"
+                placeholderTextColor="#8a9baf"
+                value={vehicleNumber}
+                onChangeText={setVehicleNumber}
+                autoCapitalize="characters"
+              />
+            </View>
+
+            <View style={styles.inputContainer}>
               <FontAwesome5 name="lock" size={16} color="#4a76ff" style={styles.icon} />
               <TextInput
                 style={styles.input}
@@ -105,10 +153,6 @@ const LoginScreen = () => {
               </TouchableOpacity>
             </View>
 
-            {/* --- NEW FORGOT PASSWORD LINK --- */}
-            <TouchableOpacity onPress={handleForgotPassword} style={styles.forgotPasswordContainer} disabled={loading}>
-              <Text style={styles.forgotPasswordText}>Forgot Password?</Text>
-            </TouchableOpacity>
 
           </View>
 
@@ -125,6 +169,10 @@ const LoginScreen = () => {
                 <Text style={styles.buttonText}>Login</Text>
               )}
             </LinearGradient>
+          </TouchableOpacity>
+
+          <TouchableOpacity style={styles.forgotPasswordButton} onPress={handleForgotPassword}>
+            <Text style={styles.forgotPasswordText}>Forgot Password?</Text>
           </TouchableOpacity>
 
           <Link href="/register" asChild>
@@ -210,18 +258,6 @@ const styles = StyleSheet.create({
     color: '#2b3b52',
     fontSize: 16,
   },
-  // --- NEW STYLES FOR FORGOT PASSWORD ---
-  forgotPasswordContainer: {
-    width: '100%',
-    alignItems: 'flex-end',
-    marginBottom: 15,
-  },
-  forgotPasswordText: {
-    color: '#4a76ff',
-    fontSize: 14,
-    fontWeight: '600',
-  },
-  // --- END NEW STYLES ---
   buttonWrapper: {
     width: '100%',
     borderRadius: 15,
@@ -252,6 +288,16 @@ const styles = StyleSheet.create({
   linkTextBold: {
     fontWeight: 'bold',
     color: '#4a76ff',
+  },
+  forgotPasswordButton: {
+    alignSelf: 'flex-end',
+    marginTop: 10,
+    marginBottom: 20,
+  },
+  forgotPasswordText: {
+    fontSize: 14,
+    color: '#4a76ff',
+    fontWeight: '600',
   },
 });
 

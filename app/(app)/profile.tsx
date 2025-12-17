@@ -1,31 +1,61 @@
 import { FontAwesome5 } from '@expo/vector-icons';
+import AsyncStorage from '@react-native-async-storage/async-storage';
 import { doc, onSnapshot } from 'firebase/firestore';
 import React, { useEffect, useState } from 'react';
 import { ActivityIndicator, Alert, StyleSheet, Text, TouchableOpacity, View } from 'react-native';
 import { auth, db } from '../../src/firebaseConfig';
 
+type Vehicle = {
+  vehicleNumber: string;
+  vehicleType: string;
+  rcNumber: string;
+};
+
 type UserProfile = {
   name: string;
   email: string;
-  vehicleNumber: string;
-  rcNumber: string;
+  vehicles?: Vehicle[];
 };
 
 const ProfileScreen = () => {
   const [profile, setProfile] = useState<UserProfile | null>(null);
+  const [selectedVehicle, setSelectedVehicle] = useState<Vehicle | null>(null);
   const [loading, setLoading] = useState(true);
 
   useEffect(() => {
-    if (auth.currentUser) {
-      const userDocRef = doc(db, "users", auth.currentUser.uid);
-      const unsubscribe = onSnapshot(userDocRef, (doc) => {
-        if (doc.exists()) {
-          setProfile(doc.data() as UserProfile);
+    if (!auth.currentUser) return;
+
+    const userDocRef = doc(db, 'users', auth.currentUser.uid);
+    const unsubscribe = onSnapshot(userDocRef, async (snap) => {
+      if (snap.exists()) {
+        const data = snap.data() as UserProfile;
+        setProfile(data);
+
+        // Try to match the currently selected vehicle from AsyncStorage
+        try {
+          const stored = await AsyncStorage.getItem('selectedVehicle');
+          const storedVehicle: Vehicle | null = stored ? JSON.parse(stored) : null;
+
+          if (data.vehicles && data.vehicles.length > 0) {
+            if (storedVehicle) {
+              const match = data.vehicles.find(
+                (v) => v.vehicleNumber === storedVehicle.vehicleNumber,
+              );
+              setSelectedVehicle(match || data.vehicles[0]);
+            } else {
+              setSelectedVehicle(data.vehicles[0]);
+            }
+          } else {
+            setSelectedVehicle(null);
+          }
+        } catch (e) {
+          console.warn('Failed to load selectedVehicle for profile:', e);
         }
-        setLoading(false);
-      });
-      return () => unsubscribe();
-    }
+      }
+      setLoading(false);
+    });
+
+    return () => unsubscribe();
   }, []);
 
   const handleSignOut = () => {
@@ -51,14 +81,12 @@ const ProfileScreen = () => {
           <FontAwesome5 name="user-alt" size={40} color="#e5e7eb" />
         </View>
         <Text style={styles.userName}>{profile?.name}</Text>
-        {/* The email has been removed from this section */}
       </View>
 
       {/* Information Section */}
       <View style={styles.section}>
         <Text style={styles.sectionTitle}>Account Details</Text>
         <View style={styles.infoCard}>
-          {/* Email is now the first item in this list */}
           <View style={styles.infoRow}>
             <FontAwesome5 name="envelope" size={20} color="#9ca3af" style={styles.infoIcon} />
             <Text style={styles.infoLabel}>Email</Text>
@@ -67,12 +95,25 @@ const ProfileScreen = () => {
           <View style={styles.infoRow}>
             <FontAwesome5 name="car" size={20} color="#9ca3af" style={styles.infoIcon} />
             <Text style={styles.infoLabel}>Vehicle Number</Text>
-            <Text style={styles.infoValue}>{profile?.vehicleNumber}</Text>
+            <Text style={styles.infoValue}>
+              {selectedVehicle?.vehicleNumber || 'Not selected'}
+            </Text>
+          </View>
+          <View style={styles.infoRow}>
+            <FontAwesome5 name="truck" size={20} color="#9ca3af" style={styles.infoIcon} />
+            <View style={styles.labelContainer}>
+              <Text style={styles.infoLabel}>Vehicle Type</Text>
+              <Text style={styles.infoValue}>
+                {selectedVehicle?.vehicleType || 'Not available'}
+              </Text>
+            </View>
           </View>
           <View style={styles.infoRow}>
             <FontAwesome5 name="id-card" size={20} color="#9ca3af" style={styles.infoIcon} />
             <Text style={styles.infoLabel}>RC Number</Text>
-            <Text style={styles.infoValue}>{profile?.rcNumber}</Text>
+            <Text style={styles.infoValue}>
+              {selectedVehicle?.rcNumber || 'Not available'}
+            </Text>
           </View>
         </View>
       </View>
@@ -130,6 +171,10 @@ const styles = StyleSheet.create({
   },
   infoIcon: {
     width: 30,
+  },
+  labelContainer: {
+    flex: 1,
+    marginLeft: 10,
   },
   infoLabel: {
     fontSize: 16,
