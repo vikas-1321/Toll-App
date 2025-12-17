@@ -11,13 +11,10 @@ import {
   onSnapshot,
   query,
   serverTimestamp,
-  updateDoc,
-  type DocumentSnapshot,
-  type QueryDocumentSnapshot,
-  type QuerySnapshot
+  updateDoc
 } from "firebase/firestore";
 import React, { useEffect, useRef, useState } from 'react';
-import { ActivityIndicator, Alert, AppState, StyleSheet, Text, View } from 'react-native';
+import { ActivityIndicator, Alert, StyleSheet, Text, View } from 'react-native';
 import { auth, db } from '../../src/firebaseConfig';
 
 // --- Types ---
