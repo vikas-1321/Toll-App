@@ -121,13 +121,16 @@ const HomeScreen = () => {
 
   const [gpsStatus, setGpsStatus] = useState<GpsStatus>('Searching');
   const [isOffline, setIsOffline] = useState(false);
-  const [isSyncing, setIsSyncing] = useState(false);
-
+  // Removed 'isSyncing' state to prevent render loops. Using Ref instead.
+  
   const locationHistoryRef = useRef<Location.LocationObject[]>([]);
   const exitTimerRef = useRef<number | null>(null);
   const tripIdRef = useRef<string | null>(null);
   const processedTripIdsRef = useRef<Set<string>>(new Set());
   const [processedIdsLoaded, setProcessedIdsLoaded] = useState(false);
+
+  // FIX: Use Ref for syncing status to avoid re-triggering useEffect
+  const isSyncingRef = useRef(false);
 
   const latestLocationRef = useRef<Location.LocationObject | null>(null);
   const lastLocationUpdateTimestampRef = useRef<number>(0);
@@ -180,7 +183,6 @@ const HomeScreen = () => {
   }, []);
 
   // --- 1. ALERT MONITORING ---
-  // Triggers alert when status switches to "Not Connected"
   useEffect(() => {
     if (gpsStatus === 'Not Connected') {
       Alert.alert("Attention", "GPS is off the charges will shift on the ANPR");
@@ -350,7 +352,7 @@ const HomeScreen = () => {
     processPending();
   }, [walletBalance, pendingDeduction, isOffline, selectedVehicle, processedIdsLoaded]);
 
-  // Offline Sync
+  // --- FIXED OFFLINE SYNC LOGIC ---
   useEffect(() => {
     const unsub = NetInfo.addEventListener(state => {
       const offline = !state.isConnected || !state.isInternetReachable;
@@ -359,14 +361,21 @@ const HomeScreen = () => {
       if (offline) {
          setGpsStatus('Not Connected'); 
       }
-      if (!offline && !isSyncing) syncOfflineTransactions();
+      
+      // FIX: Check Ref instead of State to avoid dependency loop
+      if (!offline && !isSyncingRef.current) {
+        syncOfflineTransactions();
+      }
     });
     return () => unsub();
-  }, [isSyncing, processedIdsLoaded]);
+  }, [processedIdsLoaded]); // REMOVED isSyncing from dependencies
 
   const syncOfflineTransactions = async () => {
-    if (!auth.currentUser || isSyncing || !processedIdsLoaded) return;
-    setIsSyncing(true);
+    // Double check ref in case of race condition
+    if (!auth.currentUser || isSyncingRef.current || !processedIdsLoaded) return;
+    
+    isSyncingRef.current = true; // Lock
+    
     try {
       const saved = await AsyncStorage.getItem('offlineTransactions');
       if (saved) {
@@ -375,11 +384,12 @@ const HomeScreen = () => {
         for (const tx of txs) {
           await calculateAndChargeToll(null, null, null, tx.tripId, tx);
         }
+        console.log("Synced offline transactions");
       }
     } catch (e) {
       console.error(e);
     } finally {
-      setIsSyncing(false);
+      isSyncingRef.current = false; // Unlock
     }
   };
 
