@@ -13,7 +13,7 @@ import {
   serverTimestamp,
   updateDoc
 } from "firebase/firestore";
-import React, { useEffect, useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { ActivityIndicator, Alert, StyleSheet, Text, View } from 'react-native';
 import { auth, db } from '../../src/firebaseConfig';
 
@@ -21,14 +21,17 @@ import { auth, db } from '../../src/firebaseConfig';
 type Point = { lat: number; lng: number; };
 type TollZone = { id: string; name: string; coordinates: Point[]; toll_amount?: number; };
 type PendingDeduction = { entry: Location.LocationObject; exit: Location.LocationObject; zone: TollZone; tripId: string; };
-type GpsStatus = 'Connected' | 'Searching...' | 'Disconnected' | 'Permission Denied';
+
+// UPDATED: Strict types as requested
+type GpsStatus = 'Connected' | 'Searching' | 'Not Connected';
+
 type OfflineTransaction = {
   userId: string;
   zoneId: string;
   zoneName: string;
   amount: number;
   distance: string;
-  timestamp: string; // Stored as ISO string in JSON
+  timestamp: string; 
   tripId: string;
 };
 type Vehicle = {
@@ -117,7 +120,8 @@ const HomeScreen = () => {
   const [entryPoint, setEntryPoint] = useState<Location.LocationObject | null>(null);
   const [pendingDeduction, setPendingDeduction] = useState<PendingDeduction | null>(null);
 
-  const [gpsStatus, setGpsStatus] = useState<GpsStatus>('Searching...');
+  // Initialize with 'Searching'
+  const [gpsStatus, setGpsStatus] = useState<GpsStatus>('Searching');
   const [isOffline, setIsOffline] = useState(false);
   const [isSyncing, setIsSyncing] = useState(false);
 
@@ -126,6 +130,10 @@ const HomeScreen = () => {
   const tripIdRef = useRef<string | null>(null);
   const processedTripIdsRef = useRef<Set<string>>(new Set());
   const [processedIdsLoaded, setProcessedIdsLoaded] = useState(false);
+
+  // REFS FOR STATUS LOGIC
+  const latestLocationRef = useRef<Location.LocationObject | null>(null);
+  const lastLocationUpdateTimestampRef = useRef<number>(0);
 
   // Load processed IDs on mount
   useEffect(() => {
@@ -174,15 +182,24 @@ const HomeScreen = () => {
     loadVehicle();
   }, []);
 
-  // Location Tracking
+  // --- 1. LOCATION WATCHER (Runs continuously) ---
   useEffect(() => {
     let subscriber: Location.LocationSubscription | null = null;
     const startTracking = async () => {
       let { status } = await Location.requestForegroundPermissionsAsync();
-      if (status !== 'granted') return;
+      if (status !== 'granted') {
+        setGpsStatus('Not Connected');
+        return;
+      }
+
       subscriber = await Location.watchPositionAsync(
-        { accuracy: Location.Accuracy.BestForNavigation, timeInterval: 1000, distanceInterval: 5 },
+        { 
+          accuracy: Location.Accuracy.BestForNavigation, 
+          timeInterval: 1000, 
+          distanceInterval: 2 
+        },
         (newLocation) => {
+          // Smooth location logic
           if (locationHistoryRef.current.length > 0) {
             const last = locationHistoryRef.current[locationHistoryRef.current.length - 1];
             const jump = getDistance(last.coords.latitude, last.coords.longitude, newLocation.coords.latitude, newLocation.coords.longitude);
@@ -194,15 +211,72 @@ const HomeScreen = () => {
           const avgLat = locationHistoryRef.current.reduce((sum, loc) => sum + loc.coords.latitude, 0) / locationHistoryRef.current.length;
           const avgLng = locationHistoryRef.current.reduce((sum, loc) => sum + loc.coords.longitude, 0) / locationHistoryRef.current.length;
           
+          let processedLoc = newLocation;
           if (newLocation.coords.accuracy != null && newLocation.coords.accuracy < 75) {
-            setLocation({ ...newLocation, coords: { ...newLocation.coords, latitude: avgLat, longitude: avgLng } });
+            processedLoc = { ...newLocation, coords: { ...newLocation.coords, latitude: avgLat, longitude: avgLng } };
           }
+
+          // Update State
+          setLocation(processedLoc);
+          
+          // Update Refs for Status Checker
+          latestLocationRef.current = processedLoc;
+          lastLocationUpdateTimestampRef.current = Date.now();
         }
       );
     };
     startTracking();
     return () => { if (subscriber) subscriber.remove(); };
   }, []);
+
+  // --- 2. STATUS CHECK & DB SYNC LOOP (Strictly every 3 Seconds) ---
+  useEffect(() => {
+    const checkAndSync = async () => {
+      // A. Determine Status
+      const servicesEnabled = await Location.hasServicesEnabledAsync();
+      const timeSinceLastUpdate = Date.now() - lastLocationUpdateTimestampRef.current;
+      
+      let newStatus: GpsStatus = 'Searching';
+
+      if (!servicesEnabled) {
+        newStatus = 'Not Connected'; // GPS is OFF
+      } else if (timeSinceLastUpdate < 5000 && latestLocationRef.current) {
+        // We have a recent location update (allow 5s grace period)
+        newStatus = 'Connected'; 
+      } else {
+        // Services are on, but no location for > 5 seconds
+        newStatus = 'Searching';
+      }
+
+      setGpsStatus(prev => (prev !== newStatus ? newStatus : prev));
+
+      // B. Sync to Database
+      if (auth.currentUser && !isOffline) {
+        try {
+          const userRef = doc(db, "users", auth.currentUser.uid);
+          const updateData: any = {
+            gpsStatus: newStatus,
+          };
+          
+          if (latestLocationRef.current) {
+            updateData.lastLocation = {
+              lat: latestLocationRef.current.coords.latitude,
+              lng: latestLocationRef.current.coords.longitude,
+              timestamp: serverTimestamp()
+            };
+          }
+
+          await updateDoc(userRef, updateData);
+        } catch (error) {
+          console.log("DB sync failed", error);
+        }
+      }
+    };
+
+    const intervalId = setInterval(checkAndSync, 3000); 
+
+    return () => clearInterval(intervalId);
+  }, [isOffline]);
 
   // Fetch Zones
   useEffect(() => {
@@ -231,7 +305,7 @@ const HomeScreen = () => {
 
     const wasInZone = tripZone !== null;
     if (!wasInZone && currentZone) {
-      tripIdRef.current = generateTripId(); // New trip started
+      tripIdRef.current = generateTripId(); 
     }
 
     setPhysicallyInZone(currentZone);
@@ -250,7 +324,6 @@ const HomeScreen = () => {
         const capturedTripId = tripIdRef.current;
         const exitLoc = location;
         const timerId = setTimeout(() => {
-          // Use captured tripId to prevent null reference later
           calculateAndChargeToll(entryPoint, exitLoc, tripZone, capturedTripId || undefined);
           setTripZone(null);
           setEntryPoint(null);
@@ -261,7 +334,7 @@ const HomeScreen = () => {
     }
   }, [physicallyInZone, tripZone, location]);
 
-  // Effect #3: Process Pending Deductions
+  // Process Pending Deductions
   useEffect(() => {
     const processPending = async () => {
       if (!processedIdsLoaded || !pendingDeduction || !auth.currentUser || isOffline) return;
@@ -271,20 +344,15 @@ const HomeScreen = () => {
       const ratePerMeter = getRatePerMeter(selectedVehicle?.vehicleType);
       const calculatedToll = Math.max(0, Math.round(distanceMeters * ratePerMeter));
 
-      // Use stored wallet balance or 0
       const currentBalance = walletBalance || 0;
 
-      // If balance is sufficient now
       if (currentBalance >= calculatedToll) {
         console.log("Processing pending deduction...");
         
-        // 1. Clear pending deduction FIRST to avoid loops
         const deductionToProcess = pendingDeduction;
         setPendingDeduction(null);
         await AsyncStorage.removeItem('pendingDeduction');
 
-        // 2. Call the main charge function
-        // Note: passing 'true' for isRetry force the check
         await calculateAndChargeToll(deductionToProcess.entry, deductionToProcess.exit, deductionToProcess.zone, deductionToProcess.tripId);
       }
     };
@@ -296,6 +364,10 @@ const HomeScreen = () => {
     const unsub = NetInfo.addEventListener(state => {
       const offline = !state.isConnected || !state.isInternetReachable;
       setIsOffline(offline);
+      
+      if (offline) {
+         setGpsStatus('Not Connected'); 
+      }
       if (!offline && !isSyncing) syncOfflineTransactions();
     });
     return () => unsub();
@@ -308,17 +380,10 @@ const HomeScreen = () => {
       const saved = await AsyncStorage.getItem('offlineTransactions');
       if (saved) {
         const txs: OfflineTransaction[] = JSON.parse(saved);
-        // Clear immediately so we don't loop if errors happen individually
         await AsyncStorage.removeItem('offlineTransactions'); 
         
         for (const tx of txs) {
-          // Re-use logic, passing the specific tripId from the offline record
-          await calculateAndChargeToll(
-            null, null, // entry/exit null because we just need to charge, metrics are in tx
-            null, 
-            tx.tripId, 
-            tx // Pass full transaction object to skip recalculation
-          );
+          await calculateAndChargeToll(null, null, null, tx.tripId, tx);
         }
         console.log("Synced offline transactions");
       }
@@ -329,38 +394,32 @@ const HomeScreen = () => {
     }
   };
 
-  // --- MAIN CHARGE FUNCTION ---
-  // Centralized logic to prevent duplicates
+  // --- MAIN CHARGE FUNCTION (Logic Preserved Exactly) ---
   const calculateAndChargeToll = async (
     entry: Location.LocationObject | null,
     exit: Location.LocationObject | null,
     zone: TollZone | null,
     tripId?: string,
-    preCalculatedTx?: OfflineTransaction // Optional: if coming from offline sync
+    preCalculatedTx?: OfflineTransaction 
   ) => {
     if (!auth.currentUser) return;
 
-    // 1. Get Effective Trip ID
     let effectiveTripId = tripId || tripIdRef.current;
     if (!effectiveTripId) {
       effectiveTripId = generateTripId();
       tripIdRef.current = effectiveTripId;
     }
 
-    // 2. IDEMPOTENCY CHECK: Stop if this trip ID was already processed
-    // Check memory ref first (fast) then storage (slow)
     if (processedTripIdsRef.current.has(effectiveTripId)) {
       console.log(`Trip ${effectiveTripId} already in memory ref, skipping.`);
       return;
     }
     if (await isTripIdProcessed(effectiveTripId)) {
       console.log(`Trip ${effectiveTripId} found in storage, skipping.`);
-      // Sync memory ref
       processedTripIdsRef.current.add(effectiveTripId);
       return;
     }
 
-    // 3. Calculate Amounts
     let calculatedToll = 0;
     let distanceMeters = 0;
     let zoneName = '';
@@ -378,19 +437,17 @@ const HomeScreen = () => {
       zoneName = zone.name;
       zoneId = zone.id;
     } else {
-      return; // Invalid data
+      return; 
     }
 
     const userId = auth.currentUser.uid;
 
-    // 4. OFFLINE BRANCH
+    // OFFLINE LOGIC CHECK: Preserved
     if (isOffline && !preCalculatedTx) {
-        // If offline and NOT a sync operation (sync operations pass preCalculatedTx)
-        // Check balance limit locally if possible, or just queue it
         const currentBal = walletBalance || 0;
         
+        // Low Balance check (Offline)
         if (currentBal < calculatedToll) {
-            // Save as pending, DO NOT mark as processed
             const newPending: PendingDeduction = { entry: entry!, exit: exit!, zone: zone!, tripId: effectiveTripId };
             setPendingDeduction(newPending);
             await AsyncStorage.setItem('pendingDeduction', JSON.stringify(newPending));
@@ -398,8 +455,7 @@ const HomeScreen = () => {
             return;
         }
 
-        // Save to offline queue. 
-        // IMPORTANT: Do NOT mark as processed yet. Sync function will handle that.
+        // Standard Offline (Sufficient Balance)
         const newOfflineTx: OfflineTransaction = {
             userId, zoneId, zoneName, amount: calculatedToll, 
             distance: `${distanceMeters.toFixed(0)}m`, 
@@ -415,10 +471,7 @@ const HomeScreen = () => {
         return;
     }
 
-    // 5. ONLINE BRANCH
-    // Check Balance
-    // If coming from offline sync (preCalculatedTx), we assume we must deduct regardless? 
-    // Or check balance again? Let's check balance.
+    // ONLINE LOGIC CHECK: Preserved
     const currentBal = walletBalance || 0;
     if (currentBal < calculatedToll) {
          if (!pendingDeduction && entry && exit && zone) {
@@ -432,8 +485,6 @@ const HomeScreen = () => {
          return; 
     }
 
-    // 6. EXECUTE CHARGE
-    // CRITICAL: Mark as processed BEFORE DB call to prevent race conditions
     await addProcessedTripId(effectiveTripId);
     processedTripIdsRef.current.add(effectiveTripId);
 
@@ -441,7 +492,6 @@ const HomeScreen = () => {
         const userDocRef = doc(db, "users", userId);
         await updateDoc(userDocRef, { walletBalance: increment(-calculatedToll) });
         
-        // Optimistic UI update
         setWalletBalance(prev => (prev !== null ? prev - calculatedToll : null));
 
         const txData: any = {
@@ -462,12 +512,22 @@ const HomeScreen = () => {
         }
     } catch (e) {
         console.error("Charge failed", e);
-        // If DB fails, we technically marked it processed. 
-        // In a real app, you might want to rollback, but for preventing double-charge, this is safer.
     }
   };
 
   if (loading) return <ActivityIndicator size="large" style={styles.loader} />;
+
+  const getStatusColor = () => {
+    if (gpsStatus === 'Connected') return '#34A853'; 
+    if (gpsStatus === 'Searching') return '#F4B400'; 
+    return '#d9534f'; 
+  };
+
+  const getStatusIcon = () => {
+    if (gpsStatus === 'Connected') return "map-marker-alt";
+    if (gpsStatus === 'Searching') return "compass";
+    return "wifi-slash";
+  };
 
   return (
     <View style={styles.container}>
@@ -483,8 +543,13 @@ const HomeScreen = () => {
            <View><Text style={styles.infoLabel}>Wallet Balance</Text><Text style={styles.infoValue}>₹{walletBalance?.toFixed(2) || '0.00'}</Text></View>
         </View>
         <View style={styles.infoBox}>
-          <FontAwesome5 name={isOffline ? "wifi-slash" : (gpsStatus === 'Connected' ? "map-marker-alt" : "compass")} size={20} color={isOffline || gpsStatus !== 'Connected' ? '#d9534f' : '#34A853'} style={styles.infoIcon} />
-           <View><Text style={styles.infoLabel}>GPS Status</Text><Text style={styles.infoValue}>{isOffline ? 'Offline' : gpsStatus}</Text></View>
+          <FontAwesome5 
+            name={getStatusIcon()} 
+            size={20} 
+            color={getStatusColor()} 
+            style={styles.infoIcon} 
+          />
+           <View><Text style={styles.infoLabel}>GPS Status</Text><Text style={styles.infoValue}>{gpsStatus}</Text></View>
         </View>
       </View>
 
