@@ -8,13 +8,13 @@ import { getDatabase } from "firebase/database";
 import { getFirestore } from "firebase/firestore"; // <-- ADD THIS IMPORT
 
 const firebaseConfig = {
-  apiKey: "AIzaSyBA7J827tCkWRs4NnKs03fKrlL_Aw7d1_Q",
-  authDomain: "my-location-app-c3481.firebaseapp.com",
-  databaseURL: "https://my-location-app-c3481-default-rtdb.asia-southeast1.firebasedatabase.app",
-  projectId: "my-location-app-c3481",
-  storageBucket: "my-location-app-c3481.firebasestorage.app",
-  messagingSenderId: "215068074496",
-  appId: "1:215068074496:web:82034c64dad231c315aee5"
+  apiKey: "AIzaSyBtf0g0OwWC9RzwZQbfdXN0G6m_XKflbyg",
+  authDomain: "toll-project-479605.firebaseapp.com",
+  projectId: "toll-project-479605",
+  storageBucket: "toll-project-479605.firebasestorage.app",
+  messagingSenderId: "605111517030",
+  appId: "1:605111517030:web:f261ad97433dedb83dd2a7",
+  measurementId: "G-TR5X9W78FD"
 };
 // Initialize Firebase
 const app = initializeApp(firebaseConfig);
