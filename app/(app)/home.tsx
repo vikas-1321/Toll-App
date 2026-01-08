@@ -7,9 +7,9 @@ import {
   addDoc,
   collection,
   doc,
-  increment, // <--- Add this
+  increment,
   limit,
-  onSnapshot, // <--- Add this
+  onSnapshot,
   orderBy,
   query,
   serverTimestamp,
@@ -27,8 +27,8 @@ type TollZone = {
   name: string; 
   coordinates: Point[]; 
   toll_amount?: number; 
-  max_distance: number; // The length of the zone (Situation B)
-  flat_rate: number;    // The fixed fee (Situation C)
+  max_distance: number;
+  flat_rate: number;    
 };
 type PendingDeduction = { entry: Location.LocationObject; exit: Location.LocationObject; zone: TollZone; tripId: string; };
 
@@ -226,7 +226,7 @@ useEffect(() => {
       "Device is offline. Storing locations locally and will sync later."
     );
   }
-}, [isOffline]);
+}, [isOffline]); 
 
   // --- 2. LOCATION WATCHER ---
   useEffect(() => {
@@ -280,11 +280,7 @@ useEffect(() => {
     const servicesEnabled = await Location.hasServicesEnabledAsync();
     const timeSinceLastUpdate = Date.now() - lastLocationUpdateTimestampRef.current;
     
-    // if (isOffline) {
-    //   // Keep the GPS status as it is, but we'll handle the message in the UI
-      
-    //   Alert.alert("Device is offline. Storing locations locally.");
-    // } 
+     
 
     // Default to the current status instead of 'Searching' to prevent flickering
     let targetStatus: GpsStatus = gpsStatus; 
